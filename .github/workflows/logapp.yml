@@ -1,0 +1,168 @@
+name: Build LogHelper
+on:
+  workflow_dispatch:
+  push:
+    paths: ['.github/workflows/logapp.yml']
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Write project
+        run: |
+          mkdir -p app/src/main/java/lh
+          cat > settings.gradle <<'X'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          X
+          echo 'android.useAndroidX=true' > gradle.properties
+          cat > app/build.gradle <<'X'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+            namespace 'lh'
+            compileSdk 34
+            defaultConfig { applicationId 'lh.loghelper'; minSdk 33; targetSdk 33; versionCode 1; versionName '1.0' }
+          }
+          dependencies {
+            implementation 'dev.rikka.shizuku:api:13.1.5'
+            implementation 'dev.rikka.shizuku:provider:13.1.5'
+          }
+          X
+          cat > app/src/main/AndroidManifest.xml <<'X'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+            <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+            <application android:label="LogHelper">
+              <activity android:name=".Main" android:exported="true">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+              <service android:name=".Heat"/>
+              <provider android:name="rikka.shizuku.ShizukuProvider"
+                android:authorities="${applicationId}.shizuku" android:exported="true"
+                android:multiprocess="false"
+                android:permission="android.permission.INTERACT_ACROSS_USERS_FULL"/>
+            </application>
+          </manifest>
+          X
+          cat > app/src/main/java/lh/Main.java <<'X'
+          package lh;
+          import android.app.Activity;
+          import android.content.*;
+          import android.os.Bundle;
+          import android.widget.*;
+          import java.io.*;
+          import java.util.ArrayDeque;
+          import rikka.shizuku.Shizuku;
+
+          public class Main extends Activity {
+            TextView out;
+            protected void onCreate(Bundle b) {
+              super.onCreate(b);
+              requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 1);
+              LinearLayout l = new LinearLayout(this);
+              l.setOrientation(LinearLayout.VERTICAL);
+              l.setPadding(30, 80, 30, 30);
+              button(l, "اجمع سجل الأخطاء", this::collect);
+              button(l, "انسخ", () -> {
+                getSystemService(ClipboardManager.class)
+                    .setPrimaryClip(ClipData.newPlainText("log", out.getText()));
+                toast("تم النسخ");
+              });
+              button(l, "شغّل مراقبة الحرارة", () -> startForegroundService(new Intent(this, Heat.class)));
+              button(l, "وقّف المراقبة", () -> stopService(new Intent(this, Heat.class)));
+              out = new TextView(this);
+              out.setTextIsSelectable(true);
+              ScrollView s = new ScrollView(this);
+              s.addView(out);
+              l.addView(s);
+              setContentView(l);
+            }
+            void button(LinearLayout l, String text, Runnable r) {
+              Button b = new Button(this);
+              b.setText(text);
+              b.setOnClickListener(v -> r.run());
+              l.addView(b);
+            }
+            void toast(String t) { Toast.makeText(this, t, Toast.LENGTH_LONG).show(); }
+            void collect() {
+              if (!Shizuku.pingBinder()) { toast("شغّل Shizuku أولاً"); return; }
+              if (Shizuku.checkSelfPermission() != 0) {
+                Shizuku.requestPermission(2);
+                toast("اسمح للتطبيق ثم اكبس مرة ثانية");
+                return;
+              }
+              out.setText("...");
+              new Thread(() -> {
+                String result;
+                try {
+                  java.lang.reflect.Method m = Shizuku.class.getDeclaredMethod(
+                      "newProcess", String[].class, String[].class, String.class);
+                  m.setAccessible(true);
+                  Process p = (Process) m.invoke(null, new String[]{"sh", "-c",
+                      "logcat -d -v brief -b main,system,crash -t 20000 2>&1"}, null, null);
+                  BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream()));
+                  ArrayDeque<String> keep = new ArrayDeque<>();
+                  String line;
+                  while ((line = r.readLine()) != null) {
+                    if (!line.matches("(?i).*(framegen|hyperframe|fatal|device.?lost|VK_ERROR|kgsl|AndroidRuntime).*")) continue;
+                    keep.add(line.length() > 200 ? line.substring(0, 200) : line);
+                    if (keep.size() > 120) keep.remove();
+                  }
+                  result = keep.isEmpty() ? "ما في أخطاء مطابقة" : String.join("\n", keep);
+                } catch (Exception e) {
+                  result = "خطأ: " + e;
+                }
+                String text = result;
+                runOnUiThread(() -> out.setText(text));
+              }).start();
+            }
+          }
+          X
+          cat > app/src/main/java/lh/Heat.java <<'X'
+          package lh;
+          import android.app.*;
+          import android.content.*;
+          import android.os.*;
+
+          public class Heat extends Service {
+            boolean hot;
+            final BroadcastReceiver rx = new BroadcastReceiver() {
+              public void onReceive(Context c, Intent i) {
+                float t = i.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0) / 10f;
+                if (!hot && t >= 42) { hot = true; alert("الحرارة " + t + "° نزّل المضاعفة إلى 2x"); }
+                else if (hot && t <= 39) { hot = false; alert("برد الجهاز " + t + "° بتقدر ترجع 3x"); }
+              }
+            };
+            Notification note(String channel, String text) {
+              return new Notification.Builder(this, channel)
+                  .setSmallIcon(android.R.drawable.ic_dialog_alert)
+                  .setContentTitle("LogHelper").setContentText(text).build();
+            }
+            void alert(String text) {
+              getSystemService(NotificationManager.class).notify(2, note("alert", text));
+            }
+            public void onCreate() {
+              NotificationManager n = getSystemService(NotificationManager.class);
+              n.createNotificationChannel(new NotificationChannel("run", "المراقبة", NotificationManager.IMPORTANCE_LOW));
+              NotificationChannel a = new NotificationChannel("alert", "تنبيه الحرارة", NotificationManager.IMPORTANCE_HIGH);
+              a.enableVibration(true);
+              n.createNotificationChannel(a);
+              startForeground(1, note("run", "مراقبة الحرارة شغالة"));
+              registerReceiver(rx, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+            }
+            public void onDestroy() { unregisterReceiver(rx); }
+            public IBinder onBind(Intent i) { return null; }
+          }
+          X
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: '8.7' }
+      - run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LogHelper
+          path: app/build/outputs/apk/debug/*.apk
